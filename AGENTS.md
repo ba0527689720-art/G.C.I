@@ -5,6 +5,14 @@ Autonomous Local OS, File/ADK & Browser Controller (`cua-control-server`, aligne
 - Local PC, files, media inspection, recording, triggers, multi-account control & direct Chromium CDP run via `node scripts/pc.cjs` → `/api/pc-agent/execute` → `cua-control-server` (MIT `cua-driver` + Google ADK `LocalEnvironmentToolset` + `BackupHook`).
 </app_purpose>
 
+<version_sync companion_pc_version="2.0.3" repo="https://github.com/ba0527689720-art/G.C.I">
+- This container is synced to Desktop App version `2.0.3`.
+- The live Desktop App version (`pcInfo.version` / `app_version`) is synced automatically from the PC host into the Container App UI and returned by `node scripts/pc.cjs status` (`/api/pc-agent/status`).
+- When checking `status`: compare the live Desktop App version against `companion_pc_version` (`2.0.3`).
+  - **If identical**: do NOT check GitHub or spend thought on container updates.
+  - **If the Desktop App reports a newer version**: check `https://github.com/ba0527689720-art/G.C.I` for container updates matching the new version. Before applying any updates, inspect existing container files (`AGENTS.md`, `server.ts`, `scripts/pc.cjs`, `src/`, etc.) for custom user instructions or local additions and **preserve/merge them carefully without overwriting**. After updating, bump `companion_pc_version` in `/AGENTS.md` to the new version so future turns do not re-check.
+</version_sync>
+
 <global_operational_mandates>
 1. MACHINE SEPARATION:
    Never confuse this Linux cloud container (`server.ts`, `scripts/`, `cua-skills/`) with the user's local computer.

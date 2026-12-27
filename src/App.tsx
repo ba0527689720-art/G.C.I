@@ -7,6 +7,8 @@ interface PcInfo {
   platform?: string;
   safety_mode?: string;
   execution_state?: string;
+  version?: string;
+  app_version?: string;
 }
 
 interface PcAgentStatusResponse {
@@ -157,6 +159,9 @@ export default function App() {
         ? 'מצב בטוח'
         : 'גישה מלאה'
       : '—';
+
+  const pcVersion = pcInfo?.version || pcInfo?.app_version;
+  const versionLabel = isConnected && pcVersion ? `v${pcVersion}` : '—';
 
   return (
     <div
@@ -310,9 +315,15 @@ export default function App() {
             </div>
 
             <div className="pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3 text-sm text-[#52525B]">
-              <div>
-                <span className="text-[#71717A]">מצב הרשאות: </span>
-                <span className="font-semibold text-[#18181B]">{safetyLabel}</span>
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                <div>
+                  <span className="text-[#71717A]">מצב הרשאות: </span>
+                  <span className="font-semibold text-[#18181B]">{safetyLabel}</span>
+                </div>
+                <div>
+                  <span className="text-[#71717A]">גרסת תוכנה: </span>
+                  <span className="font-semibold text-[#18181B] font-mono-tabular" dir="ltr">{versionLabel}</span>
+                </div>
               </div>
               <div className="font-mono-tabular text-xs text-[#71717A]">
                 {lastCheckedAt ? `עודכן ב-${lastCheckedAt}` : '—'}
