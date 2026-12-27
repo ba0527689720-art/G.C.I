@@ -13,6 +13,7 @@ const http = require('http');
 const fs = require('fs');
 
 const PORT = 3000;
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 let agentToken = '';
 try {
   agentToken = fs.readFileSync('.agent_token', 'utf8').trim();
@@ -27,6 +28,7 @@ function request(reqPath, method = 'GET', body = null) {
         port: PORT,
         path: reqPath,
         method,
+        agent: keepAliveAgent,
         headers: {
           'Content-Type': 'application/json',
           'X-Agent-Token': agentToken,
@@ -187,6 +189,39 @@ async function main() {
           return;
         }
       } catch (e) {}
+    }
+
+    if (command === 'batch') {
+      const filePath = getFlagVal(rest, '--file');
+      const parallel = hasFlag(rest, '--parallel');
+      const stopOnError = hasFlag(rest, '--stop-on-error');
+      const pos = stripFlags(rest, ['--file'], ['--parallel', '--stop-on-error']);
+      let rawJson = pos.join(' ');
+      if (filePath) {
+        rawJson = fs.readFileSync(filePath, 'utf8');
+      }
+      if (!rawJson) {
+        console.error('Usage: batch \'<json_array>\' [--parallel] [--stop-on-error]  OR  batch --file <path> [--parallel]');
+        process.exit(1);
+      }
+      let steps = JSON.parse(rawJson);
+      if (!Array.isArray(steps)) {
+        console.error('batch requires a JSON array of { action, params } steps');
+        process.exit(1);
+      }
+      steps = steps.map((s) => {
+        if (s && typeof s === 'object' && s.action) {
+          return { action: String(s.action), params: s.params || {} };
+        }
+        return s;
+      });
+      const res = await request('/api/pc-agent/execute-batch', 'POST', {
+        steps,
+        parallel,
+        stopOnError,
+      });
+      await printOutput(res);
+      return;
     }
 
     // -------------------------------------------------------------------------
@@ -995,11 +1030,15 @@ async function main() {
     if (command === 'bring_to_front') {
       const pidStr = getFlagVal(rest, '--pid');
       const widStr = getFlagVal(rest, ['--window-id', '--wid']);
-      if (!pidStr || !widStr) {
-        console.error('Usage: bring_to_front --pid <pid> --window-id <wid>');
+      const session = getFlagVal(rest, '--session');
+      if (!pidStr) {
+        console.error('Usage: bring_to_front --pid <pid> [--window-id <wid>] [--session <name>]');
         process.exit(1);
       }
-      await execAction('bring_to_front', { pid: parseInt(pidStr, 10), window_id: parseInt(widStr, 10) });
+      const params = { pid: parseInt(pidStr, 10) };
+      if (widStr) params.window_id = parseInt(widStr, 10);
+      if (session) params.session = session;
+      await execAction('bring_to_front', params);
       return;
     }
 
@@ -1145,6 +1184,7 @@ async function main() {
       const strategyKind = getFlagVal(rest, '--strategy');
       const profileMode = getFlagVal(rest, '--profile-mode');
       const profileName = getFlagVal(rest, '--profile-name');
+      const deliveryMode = getFlagVal(rest, '--delivery-mode');
       const session = getFlagVal(rest, '--session');
       const params = {};
       if (pidStr) params.pid = parseInt(pidStr, 10);
@@ -1154,6 +1194,8 @@ async function main() {
         params.profile = { mode: profileMode, ...(profileName ? { name: profileName } : {}) };
       }
       if (hasFlag(rest, '--allow-launch')) params.allow_launch = true;
+      if (hasFlag(rest, '--foreground')) params.delivery_mode = 'foreground';
+      else if (deliveryMode) params.delivery_mode = deliveryMode;
       if (session) params.session = session;
       await execAction('browser_prepare', params);
       return;
@@ -1546,7 +1588,7 @@ async function main() {
     console.log('  set_value --token <id> --value "<val>"     press_key <key> / hotkey <mod> <key>');
     console.log('  scroll <dir> [amount] / drag <x1> <y1> <x2> <y2> / invoke_menu "<path>"');
     console.log('  launch_app "<name|path>" [--visible] / kill_app <pid> / bring_to_front / set_window_frame');
-    console.log('  clipboard_read / clipboard_write "<text>" / run_steps --json / run_script --code');
+    console.log('  clipboard_read / clipboard_write "<text>" / run_steps --json / run_script --code / batch \'<json_array>\' [--parallel]');
     console.log(' [Direct Browser CDP]');
     console.log('  get_browser_state / browser_prepare / browser_navigate / browser_click / browser_type / browser_set_input_files');
     console.log(' [Recording]');
@@ -1563,6 +1605,8 @@ async function main() {
   } catch (err) {
     console.error('PC Bridge CLI Error:', err.message);
     process.exit(1);
+  } finally {
+    keepAliveAgent.destroy();
   }
 }
 

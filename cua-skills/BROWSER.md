@@ -25,7 +25,7 @@ You can invoke browser tools either via the **packed `browser` wrapper** (`node 
    - Continue to mutations only when `status: "ok"`, `binding_quality: "exact"`, and `mutation_allowed: true`.
 4. If `get_browser_state` returns `browser_requires_setup` or `browser_consent_required`:
    - For isolated browser: `node scripts/pc.cjs browser_prepare --session browser-run-1 --allow-launch --profile-mode isolated_named --profile-name work`
-   - Or follow `detail.next_call` with `browser_prepare` using `--strategy existing_profile --pid <pid> --window-id <wid>`.
+   - Or follow `detail.next_call` with `browser_prepare` using `--strategy existing_profile --pid <pid> --window-id <wid>`. Attaching to the user's running browser presents an approval prompt in the desktop app and Windows notification, and once the user clicks Approve it automatically confirms the browser's remote-debugging consent dialog; let the user respond rather than trying to bypass it.
 5. Snapshot semantic page refs:
    `node scripts/pc.cjs get_browser_state --target-id <tid> --tab-id <tab> --format semantic_v2 --session browser-run-1`
 6. Act with typed browser commands:

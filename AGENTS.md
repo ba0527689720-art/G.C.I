@@ -19,10 +19,10 @@ Autonomous Local OS, File/ADK & Browser Controller (`cua-control-server`, aligne
 
 3. DYNAMIC PERMISSION & SAFETY MODES:
    - Safety mode (`full_access` vs `safe`) and custom rules are managed live in the desktop app; query active state via `node scripts/pc.cjs safety` if unsure.
-   - On `userPolicyDirective`, `[SAFETY POLICY UPDATE]`, or `[AGENT SETTINGS UPDATE]`, follow the active mode and instructions immediately. In `safe` mode, wait for user confirmation (`confirm_action`) when prompted.
+   - On `userPolicyDirective`, `[SAFETY POLICY UPDATE]`, or `[AGENT SETTINGS UPDATE]`, follow the active mode and instructions immediately. In `safe` mode (or when `focus_steal_policy` is `ask` on foreground actions), wait for the user to respond to the approval prompt rather than trying to automate or bypass it.
 
 4. DIRECT VISION & MEDIA PIPELINE:
-   - Screenshots/zooms from `scripts/pc.cjs` (`computer`, `get_window_state`, `get_desktop_state`, `zoom`, `screenshot`, `run_steps` with `observe` including screenshot) auto-save to `/latest_pc_screenshot.png`.
+   - Screenshots/zooms from `scripts/pc.cjs` (`computer`, `get_window_state`, `get_desktop_state`, `zoom`, `screenshot`, `run_steps` with `observe` including screenshot) auto-save to `/latest_pc_screenshot.png` (large desktop/window PNGs are adaptively compressed in-memory to JPEG at 1:1 native pixel resolution for fast relay; small screenshots and `zoom` crops stay lossless PNG).
    - Media files read via `node scripts/pc.cjs read_file "<media_path>"` (images, video, audio, PDF up to 30MB, omitting line range) auto-save to `/latest_pc_media.<ext>`.
    - **AUTO-CHAIN SAME TURN (MANDATORY)**: Whenever calling any screenshot-producing command (without `--no-screenshot`) or media `read_file`, ALWAYS emit `view_file("/latest_pc_screenshot.png", waitForPreviousTools: true)` (or `view_file("/latest_pc_media.<ext>", waitForPreviousTools: true)`) in the **exact same tool turn** so the image enters context immediately upon command completion with zero extra LLM round-trip.
 
@@ -53,6 +53,7 @@ Autonomous Local OS, File/ADK & Browser Controller (`cua-control-server`, aligne
 | Operate a native window (Granular/Background `element_token`) | `list_windows` → `get_window_state --pid <p> --window-id <w> --query "<target>"` → `run_steps` / `click` / `set_value` with `<snapshot_id>:N` → `get_window_state --since latest` or `verify_state` |
 | Inspect small or dense UI pixels | `zoom <window_id> <x1> <y1> <x2> <y2>` → `view_file("/latest_pc_screenshot.png")` |
 | Loop, branch, or retry in one call | `run_script --code "<js over cua API>"` |
+| Batch multiple independent/sequential PC or ADK calls in 1 RTT | `batch '[{"action":"list_dir","params":{...}},{"action":"Execute","params":{...}}]' [--parallel]` |
 | Direct Chromium/Electron page | `get_browser_state` → (`browser_prepare` if requested) → `browser_click` / `browser_type` / `browser_navigate` / `browser_set_input_files` → `get_browser_state` (or `browser <action> --json '...'`) |
 | Browser CDP refused in background | Not blocked: operate via `computer` or `get_window_state` + `set_value` / `click` (re-read once if first read shows only chrome) |
 | Record an explicitly requested run | `start_recording` → actions → `stop_recording` → verify artifacts (`recording` packed or individual commands) |
@@ -66,7 +67,7 @@ Autonomous Local OS, File/ADK & Browser Controller (`cua-control-server`, aligne
 | Truncated or large accessibility tree | Narrow with `--query "text"` or `--max-depth`, or pass `--since latest` after initial read |
 | `background_unavailable` | Read `get_window_state` and use semantic `element_token` / `set_value` / `invoke_menu`; escalate to `--foreground` only if permitted |
 | `window_scope_unproven` | Driver could not prove the element belongs to that window and sent nothing; re-read that exact window |
-| `browser_requires_setup` / `browser_consent_required` | Follow `detail.next_call` via `browser_prepare`, use `isolated_named`, or drive via `computer` / `get_window_state` + `set_value`/`click` |
+| `browser_requires_setup` / `browser_consent_required` | Follow `detail.next_call` via `browser_prepare` (presents the approval prompt in `Gemini Control` / Windows Toast and auto-confirms in-browser once approved — wait for user approval), use `isolated_named`, or drive via `computer` / `get_window_state` + `set_value`/`click` |
 | Chrome 136+ blocks attaching to default `User Data` | Use `isolated_named` profile via `browser_prepare`, or launch Chrome with a custom `--user-data-dir` |
 | Any refusal, `unverifiable`, or `suspected_noop` | Read `hint` and execute `next_call` (re-observe before retrying) |
 | Accidental file edit | Call `list_backups <path>` and `undo_file_edit <path>` |
@@ -108,7 +109,7 @@ Load on demand before complex domain work (do not guess parameters):
 - `invoke_menu "<menu_path>" --pid <p> --window-id <w>` / `bring_to_front` / `set_window_frame`
 - `launch_app "<name_or_path_or_aumid_or_bundle_id>" [--visible]` (defaults to `start_minimized: true` in `pc.cjs` so it refuses cleanly if Windows denies the foreground lock instead of popping over the user's window) / `kill_app <pid>`
 - `clipboard_read` / `clipboard_write "<text>"`
-- `run_steps --json '{"steps":[...],"observe":{...}}'` / `run_script --code "<js>"`
+- `run_steps --json '{"steps":[...],"observe":{...}}'` / `run_script --code "<js>"` / `batch '<json_array>' [--parallel] [--stop-on-error]`
 - Raw JSON passthrough for any tool/field: `node scripts/pc.cjs '{"action":"...","params":{...}}'`
 </hub>
 

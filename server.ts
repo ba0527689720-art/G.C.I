@@ -548,39 +548,39 @@ tokenToSessionId.set(MASTER_TOKEN, MASTER_SESSION_ID);
 
 const SKIP_BASE64_TEXT_KEYS = new Set([
   'tree_markdown', 'text', 'stdout', 'stderr', 'content', 'window_title',
-  'app_name', 'title', 'snapshot_id', 'url', 'path', 'message', 'diff'
+  'app_name', 'title', 'snapshot_id', 'url', 'path', 'message', 'diff',
+  'screenshot_file_path', 'file_path', 'cwd', 'command', 'name', 'action', 'status'
 ]);
 
 // Deeply sanitize base64 strings from objects to prevent CLI logs/AI agent context bloat
 function sanitizeBase64(obj: any): any {
   if (!obj) return obj;
   if (typeof obj === 'string') {
+    if (obj.length <= 50) return obj;
     if (obj.startsWith('data:image/') || (obj.length > 300 && /^[A-Za-z0-9+/=]+$/.test(obj.substring(0, 100)))) {
       return '[binary image data saved to latest_screenshot.png]';
     }
     return obj;
   }
+  if (typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) {
     return obj.map(sanitizeBase64);
   }
-  if (typeof obj === 'object') {
-    const cleaned: any = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (SKIP_BASE64_TEXT_KEYS.has(k) && typeof v === 'string') {
-        cleaned[k] = v;
+  const cleaned: any = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (SKIP_BASE64_TEXT_KEYS.has(k) && typeof v === 'string') {
+      cleaned[k] = v;
+      continue;
+    }
+    if (k === 'screenshot' || k === 'screenshotBase64' || k === 'base64' || k === 'mediaBase64') {
+      if (typeof v === 'string' && v.length > 50) {
+        cleaned[k] = k === 'mediaBase64' ? '[saved to latest_pc_media]' : '[saved to latest_screenshot.png]';
         continue;
       }
-      if (k === 'screenshot' || k === 'screenshotBase64' || k === 'base64' || k === 'mediaBase64') {
-        if (typeof v === 'string' && v.length > 50) {
-          cleaned[k] = k === 'mediaBase64' ? '[saved to latest_pc_media]' : '[saved to latest_screenshot.png]';
-          continue;
-        }
-      }
-      cleaned[k] = sanitizeBase64(v);
     }
-    return cleaned;
+    cleaned[k] = sanitizeBase64(v);
   }
-  return obj;
+  return cleaned;
 }
 
 // Clean up stale non-master sessions
@@ -1298,7 +1298,12 @@ app.post('/api/pc-agent/execute', verifyAgentToken, async (req, res) => {
 
   const { action, params } = req.body;
   const actionId = 'pc_act_' + Math.random().toString(36).substring(2, 10);
-  let timeoutMs = 60000;
+  const needsApprovalWait =
+    action === 'browser_prepare' ||
+    action === 'bring_to_front' ||
+    params?.delivery_mode === 'foreground' ||
+    Boolean(params?.foreground_fallback);
+  let timeoutMs = action === 'browser_prepare' ? 115000 : needsApprovalWait ? 95000 : 60000;
   if (params) {
     if (params.timeoutMs) timeoutMs = Number(params.timeoutMs);
     else if (params.timeout_sec) timeoutMs = Number(params.timeout_sec) * 1000 + 5000;
@@ -1464,6 +1469,300 @@ app.post('/api/pc-agent/execute', verifyAgentToken, async (req, res) => {
   }
 
   res.json(sanitizeBase64(finalResponse));
+});
+
+async function dispatchSinglePcAction(
+  session: any,
+  conn: { isWsConnected: boolean; isHttpConnected: boolean; isExtWs: boolean; isExtHttp: boolean },
+  action: string,
+  params: Record<string, any> = {},
+  rawMode: boolean = false
+): Promise<any> {
+  const actionId = 'pc_act_' + Math.random().toString(36).substring(2, 10);
+  const needsApprovalWait =
+    action === 'browser_prepare' ||
+    action === 'bring_to_front' ||
+    params?.delivery_mode === 'foreground' ||
+    Boolean(params?.foreground_fallback);
+  let timeoutMs = action === 'browser_prepare' ? 115000 : needsApprovalWait ? 95000 : 60000;
+  if (params) {
+    if (params.timeoutMs) timeoutMs = Number(params.timeoutMs);
+    else if (params.timeout_sec) timeoutMs = Number(params.timeout_sec) * 1000 + 5000;
+    else if (params.timeoutSec) timeoutMs = Number(params.timeoutSec) * 1000 + 5000;
+    else if (params.timeout) timeoutMs = Number(params.timeout) * 1000 + 5000;
+  }
+
+  const promise = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingActionPromises.delete(actionId);
+      resolve({
+        success: false,
+        error: `Action timed out after ${timeoutMs / 1000}s on local PC`,
+        timedOut: true,
+      });
+    }, timeoutMs);
+    pendingActionPromises.set(actionId, { resolve, reject: resolve, timer });
+  });
+
+  const commandPayload = {
+    type: 'EXECUTE_PC_ACTION',
+    action: action || 'exec',
+    params: params || {},
+    actionId,
+  };
+
+  if (conn.isWsConnected && session.pcWs) {
+    session.pcWs.send(JSON.stringify(commandPayload));
+  } else if (conn.isHttpConnected) {
+    session.pcCommandQueue = session.pcCommandQueue || [];
+    session.pcCommandQueue.push(commandPayload);
+  } else if (conn.isExtWs && session.clientWs) {
+    session.clientWs.send(JSON.stringify({
+      type: 'EXECUTE_ACTION',
+      action: 'pc_action',
+      params: { action, params },
+      actionId,
+    }));
+  } else {
+    session.commandQueue = session.commandQueue || [];
+    session.commandQueue.push({
+      type: 'EXECUTE_ACTION',
+      action: 'pc_action',
+      params: { action, params },
+      actionId,
+    });
+  }
+
+  const result: any = await promise;
+  session.latestPcResult = result;
+
+  if (!result?.screenshotInfo) {
+    try {
+      const screenshotData =
+        result?.result?.screenshot ||
+        result?.screenshot ||
+        result?.freshState?.screenshot ||
+        result?.result?.images?.[0]?.data_base64 ||
+        result?.images?.[0]?.data_base64;
+      if (screenshotData && typeof screenshotData === 'string') {
+        const saved = saveScreenshotToFile(screenshotData, 'pc');
+        if (saved) {
+          result.screenshotInfo = {
+            savedTo: 'latest_pc_screenshot.png',
+            url: saved.relativeUrl,
+            mimeType: result?.result?.screenshotMimeType || result?.screenshotMimeType || 'image/jpeg',
+            sizeBytes: saved.sizeBytes,
+            sizeKb: saved.sizeKb,
+            timestamp: Date.now(),
+          };
+          if (!rawMode) {
+            if (result.result && result.result.screenshot) delete result.result.screenshot;
+            if (result.result && result.result.screenshotBase64) delete result.result.screenshotBase64;
+            if (Array.isArray(result.result?.images)) {
+              for (const img of result.result.images) {
+                if (img && typeof img === 'object' && img.data_base64) delete img.data_base64;
+              }
+            }
+            if (result.screenshot) delete result.screenshot;
+            if (result.screenshotBase64) delete result.screenshotBase64;
+            if (Array.isArray(result.images)) {
+              for (const img of result.images) {
+                if (img && typeof img === 'object' && img.data_base64) delete img.data_base64;
+              }
+            }
+            if (result.freshState && result.freshState.screenshot) delete result.freshState.screenshot;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (!result?.mediaInfo) {
+    try {
+      const mediaTarget = (result?.result?.is_media && result?.result?.mediaBase64)
+        ? result.result
+        : ((result?.is_media && result?.mediaBase64) ? result : null);
+      if (mediaTarget && typeof mediaTarget.mediaBase64 === 'string') {
+        const savedMedia = savePcMediaToFile(mediaTarget.mediaBase64, {
+          extension: mediaTarget.extension,
+          filename: mediaTarget.filename,
+          mimeType: mediaTarget.mime_type,
+          mediaKind: mediaTarget.media_kind,
+        });
+        if (savedMedia) {
+          result.mediaInfo = savedMedia;
+          if (!rawMode) {
+            if (result.result && result.result.mediaBase64) delete result.result.mediaBase64;
+            if (result.mediaBase64) delete result.mediaBase64;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  let finalResponse = result;
+  const shouldUnwrapEnvelope = Boolean(
+    result && (
+      result.freshState !== undefined ||
+      ((result.type === 'PC_ACTION_RESULT' || result.actionId !== undefined) && result.result !== undefined)
+    )
+  );
+  if (shouldUnwrapEnvelope) {
+    finalResponse = result.result ?? result.error ?? { error: 'Local PC action failed or timed out', rawResult: result };
+    if (typeof finalResponse === 'string') {
+      finalResponse = { error: finalResponse };
+    }
+    if (result.screenshotInfo && typeof finalResponse === 'object' && finalResponse !== null) {
+      finalResponse.screenshotInfo = result.screenshotInfo;
+    }
+    if (result.mediaInfo && typeof finalResponse === 'object' && finalResponse !== null) {
+      finalResponse.mediaInfo = result.mediaInfo;
+    }
+  }
+  return { raw: result, finalResponse };
+}
+
+app.post('/api/pc-agent/execute-batch', verifyAgentToken, async (req, res) => {
+  try { req.socket?.setNoDelay?.(true); } catch {}
+  const session = sessions.get(MASTER_SESSION_ID);
+  const isWsConnected = !!(session && session.pcWs && session.pcWs.readyState === WebSocket.OPEN);
+  const isHttpConnected = !!(session && session.lastPcHttpPoll && (Date.now() - session.lastPcHttpPoll < 12000));
+  const isExtWs = !!(session && session.clientWs && session.clientWs.readyState === WebSocket.OPEN);
+  const isExtHttp = !!(session && session.lastHttpPoll && (Date.now() - session.lastHttpPoll < 8000));
+
+  if (!session || (!isWsConnected && !isHttpConnected && !isExtWs && !isExtHttp)) {
+    return res.status(503).json({
+      error: 'Local PC Bridge & Extension are offline. Please make sure the Chrome Extension or PC Server is running.',
+      connected: false,
+    });
+  }
+
+  const rawSteps = req.body?.steps;
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0 || rawSteps.length > 50) {
+    return res.status(400).json({
+      success: false,
+      error: 'steps must be a non-empty array with at most 50 entries',
+    });
+  }
+
+  const normalizedSteps: Array<{ action: string; params: Record<string, any> }> = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== 'object' || typeof item.action !== 'string' || !item.action.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Each step in steps must be an object with a non-empty action string',
+      });
+    }
+    normalizedSteps.push({
+      action: item.action.trim(),
+      params: (item.params && typeof item.params === 'object' && !Array.isArray(item.params)) ? item.params : {},
+    });
+  }
+
+  const parallel = Boolean(req.body?.parallel);
+  const stopOnError = Boolean(req.body?.stopOnError);
+  const rawMode = req.query?.raw === 'true';
+
+  if (isWsConnected && session.pcWs) {
+    const actionId = 'pc_bat_' + Math.random().toString(36).substring(2, 10);
+    const timeoutMs = Math.max(60000, Math.min(180000, normalizedSteps.length * 30000));
+    const promise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingActionPromises.delete(actionId);
+        resolve({
+          success: false,
+          error: `Batch timed out after ${timeoutMs / 1000}s on local PC`,
+          timedOut: true,
+        });
+      }, timeoutMs);
+      pendingActionPromises.set(actionId, { resolve, reject: resolve, timer });
+    });
+
+    session.pcWs.send(JSON.stringify({
+      type: 'EXECUTE_PC_BATCH',
+      steps: normalizedSteps,
+      parallel,
+      stopOnError,
+      actionId,
+    }));
+
+    const result: any = await promise;
+    session.latestPcResult = result;
+
+    let finalResponse: any = result;
+    if (result && (result.type === 'PC_ACTION_RESULT' || result.actionId !== undefined) && result.result !== undefined) {
+      finalResponse = result.result ?? { error: 'Batch execution failed' };
+      if (typeof finalResponse === 'string') finalResponse = { error: finalResponse };
+      if (result.screenshotInfo && typeof finalResponse === 'object' && finalResponse !== null) {
+        finalResponse.screenshotInfo = result.screenshotInfo;
+      }
+      if (result.mediaInfo && typeof finalResponse === 'object' && finalResponse !== null) {
+        finalResponse.mediaInfo = result.mediaInfo;
+      }
+    }
+
+    const pcPendingHints: string[] = [];
+    if (Array.isArray(finalResponse?.results)) {
+      for (const stRes of finalResponse.results) {
+        if (stRes && Array.isArray(stRes.pendingHints)) {
+          for (const h of stRes.pendingHints) pcPendingHints.push(h?.text || h);
+        }
+        if (stRes?.userPolicyDirective && !finalResponse.userPolicyDirective) {
+          finalResponse.userPolicyDirective = stRes.userPolicyDirective;
+        }
+      }
+    }
+    const userAdviceNote = formatAndConsumeUserAdvice(session, pcPendingHints);
+    if (userAdviceNote && typeof finalResponse === 'object' && finalResponse !== null) {
+      finalResponse.userAdviceNote = userAdviceNote;
+    }
+
+    return res.json(sanitizeBase64(finalResponse));
+  }
+
+  const conn = { isWsConnected, isHttpConnected, isExtWs, isExtHttp };
+  const dispatched: any[] = [];
+  if (parallel && normalizedSteps.length > 1) {
+    const out = await Promise.all(
+      normalizedSteps.map((s) => dispatchSinglePcAction(session, conn, s.action, s.params, rawMode))
+    );
+    for (const o of out) dispatched.push(o);
+  } else {
+    for (const s of normalizedSteps) {
+      const o = await dispatchSinglePcAction(session, conn, s.action, s.params, rawMode);
+      dispatched.push(o);
+      if (stopOnError && o.finalResponse?.success === false) break;
+    }
+  }
+
+  const results = dispatched.map((d) => d.finalResponse);
+  let lastScreenshotInfo: any = undefined;
+  let lastMediaInfo: any = undefined;
+  const pcPendingHints: string[] = [];
+  let policyDirective: any = undefined;
+  for (const d of dispatched) {
+    if (d.raw?.screenshotInfo) lastScreenshotInfo = d.raw.screenshotInfo;
+    if (d.raw?.mediaInfo) lastMediaInfo = d.raw.mediaInfo;
+    if (d.finalResponse?.userPolicyDirective) policyDirective = d.finalResponse.userPolicyDirective;
+    if (Array.isArray(d.finalResponse?.pendingHints)) {
+      for (const h of d.finalResponse.pendingHints) pcPendingHints.push(h?.text || h);
+    }
+  }
+
+  const finalBatch: any = {
+    success: results.every((r) => r?.success !== false),
+    batch: true,
+    parallel,
+    count: results.length,
+    results,
+  };
+  if (lastScreenshotInfo) finalBatch.screenshotInfo = lastScreenshotInfo;
+  if (lastMediaInfo) finalBatch.mediaInfo = lastMediaInfo;
+  if (policyDirective) finalBatch.userPolicyDirective = policyDirective;
+  const userAdviceNote = formatAndConsumeUserAdvice(session, pcPendingHints);
+  if (userAdviceNote) finalBatch.userAdviceNote = userAdviceNote;
+
+  res.json(sanitizeBase64(finalBatch));
 });
 
 // API: Mint short-lived Live Executor WebSocket ticket (keeps GEMINI_API_KEY strictly server-side)
@@ -2304,6 +2603,7 @@ const liveExecutorWss = new WebSocketServer({ noServer: true, perMessageDeflate:
 
 server.on('upgrade', (request, socket, head) => {
   try {
+    try { (socket as any).setNoDelay?.(true); } catch {}
     const url = new URL(request.url || '', `http://${request.headers.host}`);
     if (url.pathname === '/ws/relay') {
       wss.handleUpgrade(request, socket, head, (ws) => {
@@ -2982,6 +3282,9 @@ wss.on('connection', (ws: WebSocket) => {
       }
 
       if (clientRole === 'pc') {
+        if (!session.pcWs || session.pcWs.readyState !== WebSocket.OPEN) {
+          session.pcWs = ws;
+        }
         session.lastPcPing = Date.now();
         if (msg.type === 'PC_ACTION_RESULT') {
           if (msg.actionId && pendingActionPromises.has(msg.actionId)) {
@@ -3120,6 +3423,17 @@ async function start() {
     if (!fs.existsSync(PC_SCREENSHOT_PATH)) {
       return res.status(404).end();
     }
+    try {
+      const fd = fs.openSync(PC_SCREENSHOT_PATH, 'r');
+      const hdr = Buffer.alloc(3);
+      const n = fs.readSync(fd, hdr, 0, 3, 0);
+      fs.closeSync(fd);
+      if (n === 3 && hdr[0] === 0xff && hdr[1] === 0xd8 && hdr[2] === 0xff) {
+        res.setHeader('Content-Type', 'image/jpeg');
+      } else {
+        res.setHeader('Content-Type', 'image/png');
+      }
+    } catch {}
     res.sendFile(PC_SCREENSHOT_PATH);
   });
   app.use(express.static(path.join(process.cwd(), 'public')));
